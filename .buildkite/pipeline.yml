@@ -110,3 +110,51 @@ steps:
       - buf lint proto
       - 'if [ -n "$(cd proto && buf format -d)" ]; then echo "Proto files are not formatted (run buf format -w)"; exit 1; fi'
     agents: { queue: "linux-medium" }
+
+  # ---- Rank 4: tests that need a service (database) started in the build ----
+  # The store suite boots MySQL / MariaDB / PostgreSQL via Testcontainers, so
+  # these steps need a Docker daemon on the agent.
+  - label: ":mysql: test: store (mysql)"
+    key: test-go-store-mysql
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - DRIVER=mysql go test ./store/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":mariadb: test: store (mariadb)"
+    key: test-go-store-mariadb
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - DRIVER=mysql MYSQL_VARIANT=mariadb go test ./store/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":postgres: test: store (postgres)"
+    key: test-go-store-postgres
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - DRIVER=postgres go test ./store/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  # ---- Rank 5: end-to-end / browser tests ----------------------------------
+  - label: ":playwright: web offline (e2e)"
+    key: test-web-offline
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - source .buildkite/lib/setup-web.sh
+      - go build -o /dev/null ./cmd/memos
+      - cd web && pnpm install --frozen-lockfile
+      - pnpm exec playwright install --with-deps chromium
+      - pnpm test:offline
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/pnpm-store", ".cache/go-mod", ".cache/go-build"]
+      name: "web-offline"
