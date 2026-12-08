@@ -1,0 +1,112 @@
+# Buildkite CI for memos.
+#
+# Mirrors the checks the GitHub Actions workflows run on pull requests
+# (backend-tests.yml, frontend-tests.yml, proto-linter.yml). Each check is its
+# own step so they run in parallel; each step installs the toolchain versions
+# the project pins (Go from go.mod, Node 24 + pnpm from web/package.json).
+# Dependency caches live under .cache/ so Buildkite can reuse them.
+
+steps:
+  # ---- Rank 1: tests that need only the code -------------------------------
+  - label: ":go: test: server"
+    key: test-go-server
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - DRIVER=sqlite go test -race ./server/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":go: test: internal"
+    key: test-go-internal
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - go test -race ./internal/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":go: test: other"
+    key: test-go-other
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - go test -race ./cmd/... ./core/... ./markdown/... ./filter/... ./provider/... ./proto/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":go: test: store (sqlite)"
+    key: test-go-store
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - DRIVER=sqlite go test ./store/...
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":vitest: web unit tests"
+    key: test-web-unit
+    command:
+      - source .buildkite/lib/setup-web.sh
+      - cd web && pnpm install --frozen-lockfile && pnpm test
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/pnpm-store"]
+      name: "pnpm"
+
+  # ---- Rank 2: build / type check ------------------------------------------
+  - label: ":vite: web build"
+    key: build-web
+    command:
+      - source .buildkite/lib/setup-web.sh
+      - cd web && pnpm install --frozen-lockfile && pnpm build
+    agents: { queue: "linux-large" }
+    cache:
+      paths: [".cache/pnpm-store"]
+      name: "pnpm"
+
+  # ---- Rank 3: lint / format -----------------------------------------------
+  - label: ":golangci-lint: go lint"
+    key: lint-go
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - source .buildkite/lib/setup-golangci.sh
+      - golangci-lint run --timeout=5m
+    agents: { queue: "linux-medium" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":go: go mod tidy + go fix"
+    key: static-go
+    command:
+      - source .buildkite/lib/setup-go.sh
+      - go mod tidy
+      - git diff --exit-code
+      - go fix -diff ./...
+    agents: { queue: "linux-medium" }
+    cache:
+      paths: [".cache/go-mod", ".cache/go-build"]
+      name: "go"
+
+  - label: ":biome: web lint + typecheck"
+    key: lint-web
+    command:
+      - source .buildkite/lib/setup-web.sh
+      - cd web && pnpm install --frozen-lockfile && pnpm lint
+    agents: { queue: "linux-medium" }
+    cache:
+      paths: [".cache/pnpm-store"]
+      name: "pnpm"
+
+  - label: ":protobuf: proto lint + format"
+    key: lint-proto
+    command:
+      - source .buildkite/lib/setup-buf.sh
+      - buf lint proto
+      - 'if [ -n "$(cd proto && buf format -d)" ]; then echo "Proto files are not formatted (run buf format -w)"; exit 1; fi'
+    agents: { queue: "linux-medium" }
