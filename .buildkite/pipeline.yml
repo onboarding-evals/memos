@@ -1,0 +1,161 @@
+# Buildkite CI for memos — mirrors the checks the project's GitHub Actions run
+# on pull requests (backend-tests.yml, frontend-tests.yml, proto-linter.yml).
+# Each step runs in an official container pinned to the versions the project
+# declares (Go from go.mod = 1.27.4, Node 24, pnpm 11.0.1, golangci-lint
+# v2.14.0, buf v1.76.0) so it does not depend on what the agent image ships.
+
+steps:
+  # ---- Rank 1: tests that need only the code -------------------------------
+  - label: ":go: test: server (race)"
+    key: go-test-server
+    timeout_in_minutes: 30
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+          environment:
+            - DRIVER=sqlite
+    command: |
+      git config --global --add safe.directory '*' \
+        && go test -v -race ./server/...
+
+  - label: ":go: test: internal (race)"
+    key: go-test-internal
+    timeout_in_minutes: 30
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+    command: |
+      git config --global --add safe.directory '*' \
+        && go test -v -race ./internal/...
+
+  - label: ":go: test: other (race)"
+    key: go-test-other
+    timeout_in_minutes: 30
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+    command: |
+      git config --global --add safe.directory '*' \
+        && go test -v -race ./cmd/... ./core/... ./markdown/... ./filter/... ./provider/... ./proto/...
+
+  - label: ":vitest: web: unit tests"
+    key: web-test
+    timeout_in_minutes: 25
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: node:24
+          workdir: /workdir
+          environment:
+            - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+    command: |
+      cd web \
+        && corepack enable \
+        && corepack prepare pnpm@11.0.1 --activate \
+        && pnpm install --frozen-lockfile \
+        && pnpm test
+
+  # ---- Rank 2: build and type check ---------------------------------------
+  - label: ":typescript: web: lint (tsc + biome)"
+    key: web-lint
+    timeout_in_minutes: 25
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: node:24
+          workdir: /workdir
+          environment:
+            - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+    command: |
+      cd web \
+        && corepack enable \
+        && corepack prepare pnpm@11.0.1 --activate \
+        && pnpm install --frozen-lockfile \
+        && pnpm lint
+
+  - label: ":vite: web: build"
+    key: web-build
+    timeout_in_minutes: 25
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: node:24
+          workdir: /workdir
+          environment:
+            - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+    command: |
+      cd web \
+        && corepack enable \
+        && corepack prepare pnpm@11.0.1 --activate \
+        && pnpm install --frozen-lockfile \
+        && pnpm build
+
+  # ---- Rank 3: lint and formatting ----------------------------------------
+  - label: ":go: go mod tidy"
+    key: go-mod-tidy
+    timeout_in_minutes: 15
+    agents:
+      queue: linux-small
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+    command: |
+      git config --global --add safe.directory '*' \
+        && go mod tidy \
+        && git diff --exit-code
+
+  - label: ":go: go fix"
+    key: go-fix
+    timeout_in_minutes: 20
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+    command: |
+      git config --global --add safe.directory '*' \
+        && go fix -diff ./...
+
+  - label: ":golangci: golangci-lint"
+    key: golangci-lint
+    timeout_in_minutes: 25
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+    command: |
+      git config --global --add safe.directory '*' \
+        && curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/v2.14.0/install.sh | sh -s -- -b $$(go env GOPATH)/bin v2.14.0 \
+        && golangci-lint run --timeout=5m
+
+  - label: ":protobuf: buf lint + format"
+    key: proto-lint
+    timeout_in_minutes: 20
+    agents:
+      queue: linux-medium
+    plugins:
+      - docker#v5.15.0:
+          image: golang:1.27.4
+          workdir: /workdir
+    command: |
+      git config --global --add safe.directory '*' \
+        && go install github.com/bufbuild/buf/cmd/buf@v1.76.0 \
+        && cd proto \
+        && buf lint \
+        && buf format -d --exit-code
