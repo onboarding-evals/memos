@@ -159,3 +159,90 @@ steps:
         && cd proto \
         && buf lint \
         && buf format -d --exit-code
+
+  # ---- Rank 4: tests that need a service started inside the build ----------
+  # The store suite boots real MySQL/MariaDB/Postgres via Testcontainers, so it
+  # runs natively on the agent host (which has Docker) rather than nested in a
+  # container, letting the test process reach the DB containers' mapped ports.
+  - label: ":database: test: store (sqlite + mysql + postgres)"
+    key: go-test-store
+    timeout_in_minutes: 45
+    agents:
+      queue: linux-large
+    env:
+      TESTCONTAINERS_RYUK_DISABLED: "true"
+      GOTOOLCHAIN: local
+    command: |
+      set -e
+      curl -sSL https://go.dev/dl/go1.27.4.linux-amd64.tar.gz -o /tmp/go.tgz
+      rm -rf /tmp/goroot && mkdir -p /tmp/goroot
+      tar -C /tmp/goroot --strip-components=1 -xzf /tmp/go.tgz
+      export PATH=/tmp/goroot/bin:$$PATH
+      git config --global --add safe.directory '*'
+      DRIVER= go test -v ./store/...
+
+  # ---- Rank 5: end-to-end / browser tests ---------------------------------
+  # Builds the SPA, boots the real server (SQLite, empty data dir) and drives
+  # Chromium against the service worker. Needs Go + Node + a browser; Chromium
+  # refuses to run as root, so setup is done as root and the suite runs as a
+  # non-root user. No push/upload.
+  - label: ":playwright: web: offline browser tests"
+    key: web-offline
+    timeout_in_minutes: 45
+    agents:
+      queue: linux-large
+    plugins:
+      - docker#v5.15.0:
+          image: node:24
+          workdir: /workdir
+          shm-size: 2g
+          environment:
+            - COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+            - CGO_ENABLED=0
+            - GOTOOLCHAIN=local
+            - PLAYWRIGHT_BROWSERS_PATH=/workdir/.cache/ms-playwright
+            - GOPATH=/workdir/.cache/go
+            - GOCACHE=/workdir/.cache/go-build
+    command: |
+      set -e
+      apt-get update
+      apt-get install -y git curl
+      curl -sSL https://go.dev/dl/go1.27.4.linux-amd64.tar.gz -o /tmp/go.tgz
+      tar -C /usr/local -xzf /tmp/go.tgz
+      ln -sf /usr/local/go/bin/go /usr/local/bin/go
+      git config --global --add safe.directory '*'
+      cd /workdir/web
+      corepack enable
+      corepack prepare pnpm@11.0.1 --activate
+      pnpm install --frozen-lockfile
+      pnpm exec playwright install --with-deps chromium
+      # Warm the Go build/module cache (also mirrors the CI "build server" step).
+      (cd /workdir && go build -o /dev/null ./cmd/memos)
+      # Chromium will not run sandboxed as root; run the suite as a normal user.
+      useradd -m tester
+      chown -R tester:tester /workdir
+      su -m tester -c 'export HOME=/home/tester PATH=/usr/local/go/bin:$$PATH && cd /workdir/web && pnpm test:offline'
+
+  # ---- Rank 7: container image build (no push) ----------------------------
+  # Builds the frontend assets, then the production Docker image from
+  # scripts/Dockerfile for the host architecture. The image is built but never
+  # pushed to any registry.
+  - label: ":docker: image build (no push)"
+    key: image-build
+    timeout_in_minutes: 40
+    agents:
+      queue: linux-large
+    env:
+      DOCKER_BUILDKIT: "1"
+    command: |
+      set -e
+      git config --global --add safe.directory '*'
+      # Build the SPA into server/frontend/dist using a Node container (the
+      # Dockerfile's Go stage embeds those assets).
+      docker run --rm -v "$$PWD":/w -w /w/web -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 node:24 \
+        bash -c "corepack enable && corepack prepare pnpm@11.0.1 --activate && pnpm install --frozen-lockfile && pnpm release"
+      docker build \
+        -f scripts/Dockerfile \
+        --build-arg VERSION=0.0.0-ci \
+        --build-arg COMMIT="$$BUILDKITE_COMMIT" \
+        -t memos-ci:local .
